@@ -1349,12 +1349,17 @@ docker_uses_nft_backend() {
 }
 
 apply_docker_nft_family_drop() {
-  local family=$1 port=$2 protocol=$3 drop_comment=$4
+  local family=$1 port=$2 protocol=$3 drop_comment=$4 chain_out
   # If Docker has IPv4/IPv6 disabled, there may be no corresponding chain.
-  nft list chain "$family" filter DOCKER-USER >/dev/null 2>&1 || return 0
-  if ! nft list chain "$family" filter DOCKER-USER 2>/dev/null | grep -Fq "comment \"${drop_comment}\""; then
-    nft insert rule "$family" filter DOCKER-USER ct state new meta l4proto "$protocol" ct original proto-dst "$port" counter drop comment "$drop_comment"
+  chain_out=$(nft list chain "$family" filter DOCKER-USER 2>/dev/null) || return 0
+  # Never prepend a drop rule when this family already has a drop/allow policy for this port.
+  if printf '%s\n' "$chain_out" | grep -Fq "comment \"SUF-DOCKER-DROP-${port}-${protocol}"; then
+    return 0
   fi
+  if printf '%s\n' "$chain_out" | grep -Fq "comment \"${drop_comment}\""; then
+    return 0
+  fi
+  nft insert rule "$family" filter DOCKER-USER ct state new meta l4proto "$protocol" ct original proto-dst "$port" counter drop comment "$drop_comment"
 }
 
 ensure_docker_nft_established_rule() {
@@ -1374,6 +1379,30 @@ ensure_docker_nft_jump() {
   fi
 }
 
+install_docker_rules_persistence_service() {
+  local unit_dir="${SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
+  local service_file="${unit_dir}/${APP_NAME}-docker-rules.service"
+  [[ -d /run/systemd/system && -x "/usr/local/sbin/${APP_NAME}" ]] || return 0
+  cat >"$service_file" <<EOF
+[Unit]
+Description=Restore SUF Docker source restriction rules
+After=network-online.target docker.service ufw.service
+Wants=network-online.target
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/${APP_NAME} --restore-docker-rules
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target docker.service
+EOF
+  chmod 0644 "$service_file"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl enable "${APP_NAME}-docker-rules.service" >/dev/null 2>&1 || true
+}
+
 remember_docker_source_rule() {
   local source=$1 port=$2 protocol=$3 entry
   entry="${source}|${port}|${protocol}"
@@ -1383,6 +1412,7 @@ remember_docker_source_rule() {
     printf '%s\n' "$entry" >>"$DOCKER_RULES_FILE"
   fi
   chmod 600 "$DOCKER_RULES_FILE"
+  install_docker_rules_persistence_service
 }
 
 restore_docker_runtime_links() {
@@ -1798,8 +1828,10 @@ ufw_update_numbered_rule_comment() {
   read -r -a rule_parts <<< "$rule_without_comment"
   [[ ${#rule_parts[@]} -ge 3 && ${rule_parts[0]} == ufw ]] ||
     die "无法解析 UFW 规则：${selected}"
-  ufw_delete_saved_rule_command "$selected"
-  ufw "${rule_parts[@]:1}" comment "$comment"
+  # Update rule comment in place first so SSH allow rules are never temporarily deleted.
+  if ! ufw "${rule_parts[@]:1}" comment "$comment"; then
+    die "更新规则备注失败，原有规则未删除。"
+  fi
   ok "已更新规则编号 ${number} 的备注：${comment}。"
   show_ufw_rules
 }
@@ -2205,6 +2237,7 @@ configure_fail2ban_sshd() {
 enabled = true
 port = ${ssh_port}
 backend = systemd
+journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd + _COMM=sshd-session
 maxretry = ${maxretry}
 findtime = ${findtime}
 bantime = ${bantime}
@@ -3053,6 +3086,10 @@ main() {
       require_root "$@"
       load_os
       show_runtime_status
+      ;;
+    --restore-docker-rules)
+      require_root "$@"
+      restore_docker_firewall_rules
       ;;
     *)
       usage >&2
