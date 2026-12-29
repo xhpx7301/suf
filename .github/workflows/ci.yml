@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check bash syntax
+        run: bash -n suf suf-alpine setup.sh install.sh uninstall.sh tests/test.sh
+
+      - name: Run ShellCheck
+        run: shellcheck -S warning -e SC1111,SC1112 suf suf-alpine setup.sh install.sh uninstall.sh tests/test.sh
+
+      - name: Run unit tests (piped)
+        run: bash tests/test.sh
+
+      - name: Run unit tests (interactive PTY)
+        run: script -qec 'bash tests/test.sh' /dev/null

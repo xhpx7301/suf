@@ -137,6 +137,7 @@ SUF 1.2.23 - Server UFW & SSH Fortress
 | `5` 查看整体安全状态 | 汇总 SSH、UFW、Fail2ban 的当前状态。 | 配置后检查，或排查问题前先了解现状。 |
 | `6` 安全初始化向导 | 先展示密钥、SSH 端口、UFW 和 Fail2ban 的变更清单；确认后按顺序执行。新 SSH 端口和当前 SSH 端口会在启用 UFW 前自动放行。 | 新服务器且已确认全部公网服务端口时使用。 |
 | `7` 卸载 SUF 并按备份恢复设置 | 先预览可恢复范围，经确认后恢复 SSH、UFW、Fail2ban 中有可靠快照的项目，并报告恢复后的状态。 | 不再使用 SUF，且希望尽可能回到安装前设置时使用。 |
+| `8` 查看运行服务与监听端口 | 列出当前正在运行的 systemd 服务以及实际监听端口和公网监听候选，不直接触发修改。 | 排查服务运行状态、核对端口监听情况或确认需要放行的公网端口。 |
 
 ### SSH 与密钥管理
 
@@ -195,7 +196,7 @@ Alpine 分支参考 Debian 版设计提供了完整一致的交互体验：
 - **SSH 与密钥管理**：与 Debian/Ubuntu 保持相同职责划分（安装公钥、启用仅密钥登录、修改 SSH 端口独立操作，默认端口 `28377`，启用仅密钥登录前自动验证完整生效配置并支持失败回滚）。
 - **nftables 防火墙管理（16 项菜单）**：统一使用 `table inet suf` 同时管理 IPv4/IPv6 流量，生成的 `/etc/nftables.d/suf.nft` 支持幂等原子重载，结构化规则持久化保存在 `/etc/suf/nftables-rules.conf`（支持从旧版 `/etc/nftables.d/suf.nft` 平滑迁移）。启用前会自动备份原有 `/etc/nftables.nft` 并接管持久化入口、提示移除冲突的 Alpine 默认 `table inet filter`，避免默认规则拦截 SSH 新端口或 80/443；安装时默认预置 `80/443` TCP/UDP 规则且不自动启用防火墙；启用前会确保放行当前 SSH 端口与来源 IP；支持编号规则查看/删除、按端口删除（IPv4/IPv6）、仅允许指定 IP/CIDR 访问（含严格校验）、TCP 连接限速、按编号/按端口修改中文备注，以及从监听端口直接交互放行。变更类操作均支持连续执行，且应用前先通过 `nft -c -f` 校验。
 - **Fail2ban 与中文状态展示**：主菜单与各状态视图均支持彩色中文状态（运行中/已启用/已关闭/未安装等）。Fail2ban 使用 `/var/log/messages` 文件后端（必要时自动启用 syslog 或安装 syslog-ng 并通过 `logger` 验证），安装启动即自动将当前 SSH 来源 IPv4/IPv6 加入 `ignoreip` 白名单并支持中文统计展示与参数自定义；修改 SSH 端口时自动同步 Fail2ban 监控端口。
-- **运行状态与权限适配**：安装、更新与卸载脚本均兼容 Alpine 的 `doas` 与 Debian 的 `sudo`，并为 `doas` 自动保留 `SSH_CONNECTION`/`SSH_CLIENT`/`SUF_HOME` 环境变量。选择“查看运行服务与监听端口”或执行 `suf services`，可列出正在运行的 OpenRC 服务以及监听进程、协议、地址和端口；主菜单 `8` 可直接卸载 SUF 命令（保留安全配置）。UFW 与 `--restore` 恢复卸载流程仅用于 Debian/Ubuntu，不适用于 Alpine。
+- **运行状态与权限适配**：安装、更新与卸载脚本均兼容 Alpine 的 `doas` 与 Debian 的 `sudo`，并为 `doas` 自动保留 `SSH_CONNECTION`/`SSH_CLIENT` 环境变量；项目自更新默认使用 root 拥有的 `/usr/local/src/suf` 并在执行前校验目录归属。选择“查看运行服务与监听端口”或执行 `suf services`，可列出正在运行的 OpenRC 服务以及监听进程、协议、地址和端口；主菜单 `8` 可直接卸载 SUF 命令（保留安全配置）。UFW 与 `--restore` 恢复卸载流程仅用于 Debian/Ubuntu，不适用于 Alpine。
 
 ## 推荐操作顺序
 

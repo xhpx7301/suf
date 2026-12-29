@@ -3,7 +3,13 @@ set -Eeuo pipefail
 
 REPO_URL="https://github.com/xhpx7301/suf.git"
 EXPECTED_ORIGIN="https://github.com/xhpx7301/suf.git"
-SUF_DIR="${SUF_HOME:-${HOME:?HOME 未设置}/suf}"
+if [[ -n ${SUF_HOME:-} ]]; then
+  SUF_DIR=$SUF_HOME
+elif [[ $EUID -eq 0 ]]; then
+  SUF_DIR="/usr/local/src/suf"
+else
+  SUF_DIR="${HOME:?HOME 未设置}/suf"
+fi
 
 info() { printf '[INFO] %s\n' "$*"; }
 ok() { printf '[ OK ] %s\n' "$*"; }
@@ -44,8 +50,8 @@ ensure_git() {
   info "未检测到 git，正在自动安装..."
   case "$package_manager" in
     apt-get)
-      "${elevate[@]}" apt-get update
-      "${elevate[@]}" apt-get install -y git
+      "${elevate[@]}" env DEBIAN_FRONTEND=noninteractive apt-get update
+      "${elevate[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y git
       ;;
     apk)
       "${elevate[@]}" apk add --no-cache git
@@ -71,7 +77,14 @@ prepare_repository() {
     die "${SUF_DIR} 已存在但不是 Git 仓库，请先改名或移走。"
   else
     info "正在克隆 SUF 仓库到 ${SUF_DIR}..."
+    if [[ $EUID -eq 0 ]]; then
+      install -d -m 755 -o root -g root "$(dirname "$SUF_DIR")"
+    fi
     git clone --depth 1 "$REPO_URL" "$SUF_DIR"
+    if [[ $EUID -eq 0 ]]; then
+      chown -R root:root "$SUF_DIR"
+      chmod 0755 "$SUF_DIR"
+    fi
     ok "SUF 仓库已克隆。"
   fi
 }
@@ -80,7 +93,11 @@ main() {
   validate_arguments "${1:-}"
   prepare_repository
   [[ -f ${SUF_DIR}/install.sh ]] || die "仓库中缺少 install.sh。"
-  bash "${SUF_DIR}/install.sh" "$@"
+  if [[ ! -t 0 ]] && (: </dev/tty) 2>/dev/null; then
+    bash "${SUF_DIR}/install.sh" "$@" </dev/tty
+  else
+    bash "${SUF_DIR}/install.sh" "$@"
+  fi
 }
 
 if [[ ${BASH_SOURCE[0]:-$0} == "$0" ]]; then

@@ -12,6 +12,7 @@ SSH_DROPIN_DIR="/etc/ssh/sshd_config.d"
 UFW_DIR="/etc/ufw"
 FAIL2BAN_JAIL="/etc/fail2ban/jail.d/suf.local"
 DOCKER_RULES_FILE="/etc/suf/docker-source-rules.conf"
+DOCKER_RULES_SERVICE="/etc/systemd/system/suf-docker-rules.service"
 
 die() {
   printf '[FAIL] %s\n' "$*" >&2
@@ -359,6 +360,15 @@ validate_installed_files() {
 }
 
 remove_installed_files() {
+  if [[ -f $DOCKER_RULES_SERVICE && ! -L $DOCKER_RULES_SERVICE ]]; then
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl disable --now suf-docker-rules.service >/dev/null 2>&1 || true
+    fi
+    rm -f "$DOCKER_RULES_SERVICE"
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+  fi
   if [[ -L $LINK ]]; then rm -f "$LINK"; fi
   if [[ -f $TARGET ]]; then rm -f "$TARGET"; fi
   if [[ -f $UNINSTALL_TARGET ]]; then rm -f "$UNINSTALL_TARGET"; fi

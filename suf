@@ -12,10 +12,13 @@ BACKUP_ROOT="/var/backups/${APP_NAME}"
 FAIL2BAN_JAIL_DIR="/etc/fail2ban/jail.d"
 FAIL2BAN_JAIL_FILE="${FAIL2BAN_JAIL_DIR}/${APP_NAME}.local"
 DOCKER_RULES_FILE="/etc/${APP_NAME}/docker-source-rules.conf"
+DEFAULT_PROJECT_DIR="/usr/local/src/${APP_NAME}"
+SSHD_BIN=""
+SSH_SERVICE=""
 LAST_CONFIGURED_USER=""
 export LC_ALL=C
 
-if [[ -t 1 ]]; then
+if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
   C_RED=$'\033[31m'
   C_GREEN=$'\033[32m'
   C_YELLOW=$'\033[33m'
@@ -101,30 +104,29 @@ apt_install() {
 }
 
 suf_project_dir() {
-  local sudo_home
   if [[ -n ${SUF_HOME:-} ]]; then
     printf '%s\n' "$SUF_HOME"
     return
   fi
+  printf '%s\n' "$DEFAULT_PROJECT_DIR"
+}
 
-  if [[ -n ${SUDO_USER:-} && $SUDO_USER != root ]]; then
-    sudo_home=$(user_home "$SUDO_USER")
-    if [[ -n $sudo_home ]]; then
-      printf '%s/suf\n' "$sudo_home"
-      return
-    fi
-  fi
-
-  printf '%s/suf\n' "$HOME"
+verify_root_owned_path() {
+  local path=$1 label=${2:-$1} owner
+  [[ ! -L $path ]] || die "${label} 是符号链接，拒绝继续。"
+  owner=$(stat -c '%u' "$path" 2>/dev/null || echo 1)
+  [[ $owner -eq 0 ]] || die "${label} 不属于 root（UID=${owner}），拒绝以 root 权限执行。"
 }
 
 update_suf_project() {
-  local project_dir origin
+  local project_dir parent_dir origin
   project_dir=$(suf_project_dir)
   apt_install git
 
   [[ ! -L $project_dir ]] || die "${project_dir} 是符号链接，拒绝更新。"
   if [[ -d ${project_dir}/.git ]]; then
+    verify_root_owned_path "$project_dir"
+    verify_root_owned_path "${project_dir}/.git"
     origin=$(git -C "$project_dir" remote get-url origin 2>/dev/null || true)
     [[ $origin == "${APP_REPOSITORY}.git" ]] || die "${project_dir} 的远程仓库不是 ${APP_REPOSITORY}。"
     [[ -z $(git -C "$project_dir" status --porcelain) ]] || die "${project_dir} 存在未提交修改，请先处理后再更新。"
@@ -133,11 +135,20 @@ update_suf_project() {
   elif [[ -e $project_dir ]]; then
     die "${project_dir} 已存在但不是 SUF Git 仓库，拒绝覆盖。"
   else
-    info "未找到本地 SUF 仓库，正在克隆..."
+    parent_dir=$(dirname "$project_dir")
+    if [[ ! -d $parent_dir ]]; then
+      install -d -m 755 -o root -g root "$parent_dir"
+    fi
+    verify_root_owned_path "$parent_dir"
+    info "未找到本地 SUF 仓库，正在克隆到 ${project_dir}..."
     git clone --depth 1 "${APP_REPOSITORY}.git" "$project_dir"
+    chown -R root:root "$project_dir"
+    chmod 0755 "$project_dir"
   fi
 
   [[ -f ${project_dir}/install.sh && -f ${project_dir}/suf ]] || die "SUF 仓库内容不完整，未执行安装。"
+  verify_root_owned_path "$project_dir"
+  verify_root_owned_path "${project_dir}/install.sh"
   bash "${project_dir}/install.sh" --no-launch
   ok "SUF 已更新。退出后重新执行 suf 即可使用新版本。"
 }
@@ -170,17 +181,22 @@ ensure_openssh() {
 
 effective_sshd_value() {
   local key=$1
+  [[ -n ${SSHD_BIN:-} ]] || SSHD_BIN=$(find_sshd_bin 2>/dev/null || true)
+  [[ -n $SSHD_BIN ]] || return 1
   # Consume all sshd output: exiting awk early can make sshd receive SIGPIPE.
   "$SSHD_BIN" -T 2>/dev/null | awk -v wanted="$key" '$1 == wanted && !found { print $2; found=1 }'
 }
 
 effective_sshd_values() {
   local key=$1
+  [[ -n ${SSHD_BIN:-} ]] || SSHD_BIN=$(find_sshd_bin 2>/dev/null || true)
+  [[ -n $SSHD_BIN ]] || return 1
   "$SSHD_BIN" -T 2>/dev/null | awk -v wanted="$key" '$1 == wanted { print $2 }'
 }
 
 current_ssh_port() {
   local port
+  [[ -n ${SSHD_BIN:-} ]] || SSHD_BIN=$(find_sshd_bin 2>/dev/null || true)
   port=$(effective_sshd_value port || true)
   printf '%s\n' "${port:-22}"
 }
@@ -228,9 +244,29 @@ prompt_ufw_allow_protocols() {
 }
 
 prompt_ufw_comment() {
-  local default_comment=$1 comment
-  read -r -p "备注 [${default_comment}]：" comment
-  printf '%s\n' "${comment:-$default_comment}"
+  local default_comment=$1 comment cleaned
+  while true; do
+    if ! read -r -p "备注 [${default_comment}]：" comment; then
+      printf '\n' >&2
+      return 1
+    fi
+    comment=${comment:-$default_comment}
+    if [[ $comment == *'|'* || $comment == *'"'* || $comment == *"'"* || $comment == *'\'* ]]; then
+      warn '备注不能包含 |、"、'\'' 或 \，请重新输入。'
+      continue
+    fi
+    cleaned=$(printf '%s' "$comment" | tr -d '\001-\037\177')
+    if [[ $cleaned != "$comment" ]]; then
+      warn '备注不能包含控制字符，请重新输入。'
+      continue
+    fi
+    if ((${#comment} > 96)); then
+      warn "备注过长（${#comment} 字节，最多 96 字节），请精简。"
+      continue
+    fi
+    printf '%s\n' "$comment"
+    return
+  done
 }
 
 prompt_positive_integer() {
@@ -261,6 +297,7 @@ prompt_duration() {
 
 valid_ip_or_cidr() {
   local value=$1
+  [[ -n $value && $value =~ ^[0-9A-Fa-f:./]+$ ]] || return 1
   awk -v input="$value" '
     function valid_ipv4(ip,    parts, n, i) {
       if (ip !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) return 0
@@ -326,9 +363,100 @@ current_ssh_client_ip() {
   candidate=${candidate#[}
   candidate=${candidate%]}
   candidate=${candidate%%\%*}
+  if [[ $candidate =~ ^::[fF]{4}:([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+    candidate=${BASH_REMATCH[1]}
+  fi
   if [[ -n $candidate && $candidate =~ ^[0-9A-Fa-f:.]+$ ]] && [[ $candidate == *.* || $candidate == *:* ]]; then
     printf '%s\n' "$candidate"
   fi
+}
+
+ip_matches_source() {
+  local client_ip=$1 source=$2
+  [[ $source == any ]] && return 0
+  [[ $client_ip == "$source" ]] && return 0
+  [[ -n $client_ip && -n $source && $client_ip =~ ^[0-9A-Fa-f:.]+$ && $source =~ ^[0-9A-Fa-f:./]+$ ]] || return 1
+  awk -v client="$client_ip" -v src="$source" '
+    function hex_val(ch,    pos) {
+      pos = index("0123456789abcdef", tolower(ch))
+      return pos > 0 ? pos - 1 : -1
+    }
+    function expand_v4(ip,    p, n) {
+      n = split(ip, p, ".")
+      if (n != 4) return ""
+      return sprintf("%02x%02x%02x%02x", p[1] + 0, p[2] + 0, p[3] + 0, p[4] + 0)
+    }
+    function strtonum_hex(s,    i, v, c) {
+      v = 0
+      for (i = 1; i <= length(s); i++) {
+        c = hex_val(substr(s, i, 1))
+        if (c < 0) return -1
+        v = v * 16 + c
+      }
+      return v
+    }
+    function expand_v6(ip,    tail, v4h, halves, nh, left, right, nl, nr, i, out, g) {
+      if (ip ~ /\./) {
+        tail = ip
+        sub(/^.*:/, "", tail)
+        v4h = expand_v4(tail)
+        if (v4h == "") return ""
+        sub(/:[^:]*$/, ":" substr(v4h, 1, 4) ":" substr(v4h, 5, 4), ip)
+      }
+      if (index(ip, "::") > 0) {
+        nh = split(ip, halves, "::")
+        if (nh > 2) return ""
+        nl = (halves[1] == "" ? 0 : split(halves[1], left, ":"))
+        nr = (halves[2] == "" ? 0 : split(halves[2], right, ":"))
+        if (nl + nr >= 8) return ""
+        out = ""
+        for (i = 1; i <= nl; i++) out = out sprintf("%04x", strtonum_hex(left[i]))
+        for (i = 1; i <= 8 - nl - nr; i++) out = out "0000"
+        for (i = 1; i <= nr; i++) out = out sprintf("%04x", strtonum_hex(right[i]))
+        return out
+      }
+      g = split(ip, left, ":")
+      if (g != 8) return ""
+      out = ""
+      for (i = 1; i <= 8; i++) out = out sprintf("%04x", strtonum_hex(left[i]))
+      return out
+    }
+    function match_hex_prefix(a, b, prefix,    full, rem, mask, va, vb) {
+      if (a == "" || b == "" || length(a) != length(b)) return 0
+      full = int(prefix / 4)
+      rem = prefix % 4
+      if (full > 0 && substr(a, 1, full) != substr(b, 1, full)) return 0
+      if (rem == 0) return 1
+      va = hex_val(substr(a, full + 1, 1))
+      vb = hex_val(substr(b, full + 1, 1))
+      mask = (rem == 1 ? 8 : rem == 2 ? 12 : 14)
+      return (int(va / (16 - mask)) == int(vb / (16 - mask)))
+    }
+    BEGIN {
+      n = split(src, segs, "/")
+      sip = segs[1]
+      if (sip ~ /:/) {
+        prefix = (n == 2 ? segs[2] + 0 : 128)
+        sh = expand_v6(sip)
+        if (client ~ /:/) {
+          ch = expand_v6(client)
+        } else {
+          v4 = expand_v4(client)
+          ch = (v4 == "" ? "" : "00000000000000000000ffff" v4)
+        }
+        exit !match_hex_prefix(ch, sh, prefix)
+      } else {
+        prefix = (n == 2 ? segs[2] + 0 : 32)
+        sh = expand_v4(sip)
+        if (client ~ /^::[fF]{4}:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {
+          sub(/^::[fF]{4}:/, "", client)
+        }
+        if (client ~ /:/) exit 1
+        ch = expand_v4(client)
+        exit !match_hex_prefix(ch, sh, prefix)
+      }
+    }
+  '
 }
 
 user_home() {
@@ -371,6 +499,7 @@ ensure_admin_user() {
   fi
 
   if ! user_has_sudo "$target_user"; then
+    apt_install sudo
     usermod -aG sudo "$target_user"
     ok "已把 ${target_user} 加入 sudo 组。"
   fi
@@ -404,8 +533,17 @@ validate_public_key() {
   rm -f "$tmp"
 }
 
+public_key_fingerprint() {
+  local key_line=$1 fp=""
+  if fp=$(printf '%s\n' "$key_line" | ssh-keygen -lf - 2>/dev/null | awk '{print $2}') && [[ -n $fp ]]; then
+    printf '%s\n' "$fp"
+  else
+    printf '%s\n' '[无效密钥]'
+  fi
+}
+
 install_public_key() {
-  local target_user home ssh_dir auth_file public_key key_type key_body fingerprint access_mode
+  local target_user target_group home ssh_dir auth_file public_key key_type key_body fingerprint access_mode
 
   printf '\n选择该密钥登录账号的权限：\n（1）管理员权限（root 或 sudo）\n（2）普通用户（无 sudo）\n'
   read -r -p "请选择 [1]：" access_mode
@@ -426,13 +564,14 @@ install_public_key() {
 
   home=$(user_home "$target_user")
   [[ -n $home && -d $home ]] || die "找不到 ${target_user} 的家目录。"
+  target_group=$(id -gn "$target_user")
 
   printf '\n请在本地电脑生成 Ed25519 密钥（已有密钥可跳过）：\n'
-  printf '  Windows PowerShell：ssh-keygen -t ed25519 -a 100 -f "$env:USERPROFILE\.ssh\id_ed25519_suf_ai"\n'
-  printf '  macOS/Linux：      ssh-keygen -t ed25519 -a 100 -f ~/.ssh/id_ed25519_suf_ai\n'
+  printf '%s\n' '  Windows PowerShell：ssh-keygen -t ed25519 -a 100 -f "$env:USERPROFILE\.ssh\id_ed25519_suf_ai"'
+  printf '%s\n' '  macOS/Linux：      ssh-keygen -t ed25519 -a 100 -f ~/.ssh/id_ed25519_suf_ai'
   printf '按提示设置私钥口令；公钥文件是 id_ed25519_suf_ai.pub。\n'
-  printf '  Windows 复制公钥：Get-Content "$env:USERPROFILE\.ssh\id_ed25519_suf_ai.pub" | Set-Clipboard\n'
-  printf '  macOS/Linux 查看：cat ~/.ssh/id_ed25519_suf_ai.pub\n'
+  printf '%s\n' '  Windows 复制公钥：Get-Content "$env:USERPROFILE\.ssh\id_ed25519_suf_ai.pub" | Set-Clipboard'
+  printf '%s\n' '  macOS/Linux 查看：cat ~/.ssh/id_ed25519_suf_ai.pub'
   printf '只粘贴 .pub 内容，私钥不要上传服务器。\n\n'
   read -r -p "准备好公钥后按 Enter 继续：" _
   read -r -p "粘贴公钥文件（.pub）的完整单行内容：" public_key
@@ -440,13 +579,14 @@ install_public_key() {
 
   ssh_dir="${home}/.ssh"
   auth_file="${ssh_dir}/authorized_keys"
-  install -d -m 700 -o "$target_user" -g "$target_user" "$ssh_dir"
+  install -d -m 700 -o "$target_user" -g "$target_group" "$ssh_dir"
   touch "$auth_file"
-  chown "$target_user:$target_user" "$auth_file"
+  chown "${target_user}:${target_group}" "$auth_file"
   chmod 600 "$auth_file"
 
   read -r key_type key_body _ <<<"$public_key"
   if awk -v type="$key_type" -v body="$key_body" '
+    /^[[:space:]]*(#|$)/ { next }
     {
       for (i = 1; i < NF; i++) {
         if ($i == type && $(i + 1) == body) {
@@ -462,7 +602,7 @@ install_public_key() {
     ok "公钥已写入 ${auth_file}。"
   fi
 
-  fingerprint=$(printf '%s\n' "$public_key" | ssh-keygen -lf - | awk '{print $2}')
+  fingerprint=$(public_key_fingerprint "$public_key")
   LAST_CONFIGURED_USER=$target_user
   printf '账号：%s\n指纹：%s\n' "$target_user" "$fingerprint"
   printf '\n请保持当前 SSH 会话不关闭，并在第二个终端测试密钥登录：\n'
@@ -486,12 +626,12 @@ authorized_key_file() {
 authorized_key_entries() {
   local auth_file=$1
   [[ -r $auth_file ]] || return 0
-  awk '{for(i=1;i<NF;i++) if($i ~ /^(ssh-ed25519|sk-ssh-ed25519@openssh.com)$/ && $(i+1)!="") {comment=""; for(j=i+2;j<=NF;j++) comment=comment (comment ? " " : "") $j; printf "%d\t%s\t%s\t%s\n", NR,$i,$(i+1),comment; break}}' "$auth_file"
+  awk '/^[[:space:]]*(#|$)/ { next } {for(i=1;i<NF;i++) if($i ~ /^(ssh-ed25519|sk-ssh-ed25519@openssh.com)$/ && $(i+1)!="") {comment=""; for(j=i+2;j<=NF;j++) comment=comment (comment ? " " : "") $j; printf "%d\t%s\t%s\t%s\n", NR,$i,$(i+1),comment; break}}' "$auth_file"
 }
 
 all_authorized_key_entries() {
-  local target_user passwd uid gid gecos home shell auth_file line key_type key_body comment
-  while IFS=: read -r target_user passwd uid gid gecos home shell; do
+  local target_user home auth_file line key_type key_body comment
+  while IFS=: read -r target_user _ _ _ _ home _; do
     [[ -n $target_user && -n $home ]] || continue
     auth_file="${home}/.ssh/authorized_keys"
     [[ -r $auth_file ]] || continue
@@ -503,10 +643,10 @@ all_authorized_key_entries() {
 }
 
 show_authorized_keys() {
-  local target_user auth_file line key_type key_body comment fingerprint index=0
+  local target_user key_type key_body comment fingerprint index=0
   printf '\n所有账号的已安装公钥：\n'
-  while IFS=$'\t' read -r target_user auth_file line key_type key_body comment; do
-    fingerprint=$(printf '%s %s\n' "$key_type" "$key_body" | ssh-keygen -lf - | awk '{print $2}')
+  while IFS=$'\t' read -r target_user _ _ key_type key_body comment; do
+    fingerprint=$(public_key_fingerprint "${key_type} ${key_body}")
     index=$((index + 1))
     printf '  [%d] 用户：%s  %s  %s\n' "$index" "$target_user" "$fingerprint" "${comment:--}"
   done < <(all_authorized_key_entries)
@@ -514,13 +654,13 @@ show_authorized_keys() {
 }
 
 remove_authorized_key() {
-  local target_user auth_file entries choice selected_line selected_key_type selected_key_body
-  local line key_type key_body comment fingerprint index=0
+  local target_user target_group auth_file entries choice selected_line selected_key_type selected_key_body
+  local key_type key_body comment fingerprint index=0
   entries=$(all_authorized_key_entries)
   [[ -n $entries ]] || die "没有找到有效的 Ed25519 公钥。"
   printf '\n所有账号的已安装公钥：\n'
-  while IFS=$'\t' read -r target_user auth_file line key_type key_body comment; do
-    fingerprint=$(printf '%s %s\n' "$key_type" "$key_body" | ssh-keygen -lf - | awk '{print $2}')
+  while IFS=$'\t' read -r target_user _ _ key_type key_body comment; do
+    fingerprint=$(public_key_fingerprint "${key_type} ${key_body}")
     index=$((index + 1))
     printf '  [%d] 用户：%s  %s  %s\n' "$index" "$target_user" "$fingerprint" "${comment:--}"
   done <<<"$entries"
@@ -532,11 +672,12 @@ remove_authorized_key() {
   if (( $(authorized_key_count "$target_user") <= 1 )); then
     warn "账号 ${target_user} 只剩这一把有效公钥；删除后将无法通过 SSH 密钥登录该账号。"
   fi
-  fingerprint=$(printf '%s %s\n' "$selected_key_type" "$selected_key_body" | ssh-keygen -lf - | awk '{print $2}')
+  fingerprint=$(public_key_fingerprint "${selected_key_type} ${selected_key_body}")
   warn "将从账号 ${target_user}（${auth_file}）删除公钥 ${fingerprint}。"
   confirm "确认删除吗？" || die "取消删除公钥。"
+  target_group=$(id -gn "$target_user")
   sed -i "${selected_line}d" "$auth_file"
-  chown "$target_user:$target_user" "$auth_file"
+  chown "${target_user}:${target_group}" "$auth_file"
   chmod 600 "$auth_file"
   ok "已删除公钥 ${fingerprint}。"
 }
@@ -568,7 +709,7 @@ backup_ssh_config() {
   local stamp backup_dir
   stamp=$(date +%Y%m%d-%H%M%S)
   backup_dir="${BACKUP_ROOT}/${stamp}"
-  mkdir -p "$backup_dir"
+  install -d -m 700 -o root -g root "$BACKUP_ROOT" "$backup_dir"
   cp -a "$SSH_MAIN" "${backup_dir}/sshd_config"
   if [[ -e $SSH_DROPIN ]]; then
     cp -a "$SSH_DROPIN" "${backup_dir}/00-suf-hardening.conf"
@@ -645,7 +786,7 @@ active_foreign_ssh_port_directives() {
     [[ $file == "$SSH_DROPIN" ]] && continue
     awk -v file="$file" '
       /^[[:space:]]*[Pp][Oo][Rr][Tt][[:space:]]+/ {
-        printf "%s:%d:%s\\n", file, NR, $0
+        printf "%s:%d:%s\n", file, NR, $0
       }
     ' "$file"
   done < <(
@@ -677,6 +818,7 @@ authorized_key_count() {
   auth_file="${home}/.ssh/authorized_keys"
   [[ -r $auth_file ]] || { printf '0\n'; return; }
   awk '
+    /^[[:space:]]*(#|$)/ { next }
     {
       for (i = 1; i < NF; i++) {
         if ($i ~ /^(ssh-ed25519|sk-ssh-ed25519@openssh.com)$/ && $(i + 1) != "") {
@@ -706,7 +848,7 @@ require_tested_key_login() {
 }
 
 write_sshd_hardening() {
-  local port=$1 target_user=$2 backup_dir effective permit_root effective_root effective_ports
+  local port=$1 target_user=$2 backup_dir effective permit_root effective_root effective_ports expected
   if [[ $target_user == root ]]; then
     permit_root='prohibit-password'
   else
@@ -905,6 +1047,7 @@ change_ssh_port() {
 
 allow_extra_ufw_ports() {
   local input entry port proto
+  local -a entries=()
   printf '\n额外端口格式示例：8443/tcp,51820/udp。留空表示不添加。\n'
   read -r -p "需要额外放行的端口：" input
   [[ -n $input ]] || return 0
@@ -924,43 +1067,13 @@ allow_extra_ufw_ports() {
   done
 }
 
-configure_ufw() {
-  local current_port ssh_port
-  apt_install ufw
-  ensure_openssh
-  current_port=$(current_ssh_port)
-  ssh_port=$(prompt_port "$current_port" "SSH 端口")
-
-  warn "请确保云安全组同时放行 TCP/${ssh_port}。"
-  confirm "确认继续配置 UFW 吗？" || die "取消操作。"
-
-  ufw default deny incoming
-  ufw default allow outgoing
-  ufw allow "${ssh_port}/tcp" comment 'SUF SSH 管理'
-  if [[ $current_port != "$ssh_port" ]]; then
-    ufw allow "${current_port}/tcp" comment '当前 SSH 临时端口'
-  fi
-
-  if confirm "这台服务器需要对公网提供 HTTP/HTTPS 吗？"; then
-    ufw allow 80/tcp comment '网页 HTTP'
-    ufw allow 443/tcp comment '加密网页 HTTPS'
-  fi
-  allow_extra_ufw_ports
-
-  warn "启用后，未明确放行的入站端口将被阻止。"
-  ufw_show_added_sorted || true
-  confirm "确认以上规则完整，可以启用 UFW 吗？" || die "UFW 尚未启用。"
-  ufw --force enable
-  ok "UFW 已启用。当前和目标 SSH 端口均已放行，旧规则不会被脚本自动删除。"
-  show_ufw_status
-}
-
 require_ufw() {
   command -v ufw >/dev/null 2>&1 || die "UFW 尚未安装，请先选择安装。"
 }
 
 ensure_default_web_ufw_rules() {
-  local port protocol comment
+  local port protocol comment added_out
+  added_out=$(ufw show added 2>/dev/null || true)
   for port in 80 443; do
     if [[ $port == 80 ]]; then
       comment='网页 HTTP'
@@ -968,7 +1081,7 @@ ensure_default_web_ufw_rules() {
       comment='加密网页 HTTPS'
     fi
     for protocol in tcp udp; do
-      if ufw show added 2>/dev/null | grep -Eq "^ufw allow ${port}/${protocol}([[:space:]]|$)"; then
+      if grep -Eq "^ufw allow ${port}/${protocol}([[:space:]]|$)" <<<"$added_out"; then
         continue
       fi
       ufw allow "${port}/${protocol}" comment "$comment"
@@ -1278,7 +1391,9 @@ show_listening_ports() {
     [[ -n $protocols ]] || continue
     comment=$(prompt_ufw_comment '从监听服务放行')
     for protocol in $protocols; do
-      if ufw show added | grep -Eq "^ufw (allow|limit) ${port}/${protocol}([[:space:]]|$)"; then
+      local added_out
+      added_out=$(ufw show added 2>/dev/null || true)
+      if grep -Eq "^ufw (allow|limit) ${port}/${protocol}([[:space:]]|$)" <<<"$added_out"; then
         warn "已存在 ${port}/${protocol} 的广泛放行或限速规则，未重复添加。"
       else
         ufw allow "${port}/${protocol}" comment "$comment"
@@ -1304,11 +1419,12 @@ ufw_allow_port() {
 }
 
 remove_broad_ufw_allows() {
-  local port=$1 protocol=$2 action rule_spec attempts
+  local port=$1 protocol=$2 action rule_spec attempts added_out
   local -a broad_actions=(allow limit)
   local -a broad_specs=("${port}/${protocol}" "${port}")
 
-  if ! ufw show added | grep -Eq "^ufw (allow|limit) (${port}/${protocol}|${port})([[:space:]]|$)"; then
+  added_out=$(ufw show added 2>/dev/null || true)
+  if ! grep -Eq "^ufw (allow|limit) (${port}/${protocol}|${port})([[:space:]]|$)" <<<"$added_out"; then
     return
   fi
 
@@ -1319,7 +1435,7 @@ remove_broad_ufw_allows() {
   for action in "${broad_actions[@]}"; do
     for rule_spec in "${broad_specs[@]}"; do
       attempts=0
-      while ufw show added | grep -Eq "^ufw ${action} ${rule_spec}([[:space:]]|$)"; do
+      while added_out=$(ufw show added 2>/dev/null || true) && grep -Eq "^ufw ${action} ${rule_spec}([[:space:]]|$)" <<<"$added_out"; do
         ((attempts += 1))
         ((attempts <= 20)) || die "广泛放行规则过多，请通过编号规则菜单人工处理。"
         ufw --force delete "$action" "$rule_spec"
@@ -1327,7 +1443,8 @@ remove_broad_ufw_allows() {
     done
   done
 
-  if ufw show added | grep -Eq "^ufw (allow|limit) (${port}/${protocol}|${port})([[:space:]]|$)"; then
+  added_out=$(ufw show added 2>/dev/null || true)
+  if grep -Eq "^ufw (allow|limit) (${port}/${protocol}|${port})([[:space:]]|$)" <<<"$added_out"; then
     die "仍检测到广泛放行规则，请通过编号规则菜单人工删除。"
   fi
 }
@@ -1349,33 +1466,38 @@ docker_uses_nft_backend() {
 }
 
 apply_docker_nft_family_drop() {
-  local family=$1 port=$2 protocol=$3 drop_comment=$4 chain_out
+  local family=$1 port=$2 protocol=$3 drop_comment=$4 chain_out return_handle
   # If Docker has IPv4/IPv6 disabled, there may be no corresponding chain.
-  chain_out=$(nft list chain "$family" filter DOCKER-USER 2>/dev/null) || return 0
-  # Never prepend a drop rule when this family already has a drop/allow policy for this port.
+  chain_out=$(nft -a list chain "$family" filter DOCKER-USER 2>/dev/null) || return 0
+  # Never add a drop rule when this family already has a drop policy for this port.
   if printf '%s\n' "$chain_out" | grep -Fq "comment \"SUF-DOCKER-DROP-${port}-${protocol}"; then
     return 0
   fi
   if printf '%s\n' "$chain_out" | grep -Fq "comment \"${drop_comment}\""; then
     return 0
   fi
-  nft insert rule "$family" filter DOCKER-USER ct state new meta l4proto "$protocol" ct original proto-dst "$port" counter drop comment "$drop_comment"
+  return_handle=$(printf '%s\n' "$chain_out" | awk '/[[:space:]]return([[:space:]]|$)/ { for (i = 1; i < NF; i++) if ($i == "handle") { print $(i + 1); exit } }')
+  if [[ -n $return_handle ]]; then
+    nft insert rule "$family" filter DOCKER-USER handle "$return_handle" ct status dnat ct state new meta l4proto "$protocol" ct original proto-dst "$port" counter drop comment "\"${drop_comment}\""
+  else
+    nft add rule "$family" filter DOCKER-USER ct status dnat ct state new meta l4proto "$protocol" ct original proto-dst "$port" counter drop comment "\"${drop_comment}\""
+  fi
 }
 
 ensure_docker_nft_established_rule() {
-  local family=$1 chain=$2 comment=$3
-  nft list chain "$family" filter "$chain" >/dev/null 2>&1 || return 0
-  if ! nft list chain "$family" filter "$chain" 2>/dev/null | grep -Fq "comment \"${comment}\""; then
-    nft insert rule "$family" filter "$chain" ct state established,related counter accept comment "$comment"
+  local family=$1 chain=$2 comment=$3 chain_out
+  chain_out=$(nft list chain "$family" filter "$chain" 2>/dev/null) || return 0
+  if ! grep -Fq "comment \"${comment}\"" <<<"$chain_out"; then
+    nft insert rule "$family" filter "$chain" ct state established,related counter accept comment "\"${comment}\""
   fi
 }
 
 ensure_docker_nft_jump() {
-  local family=$1
+  local family=$1 chain_out
   nft list chain "$family" filter SUF-DOCKER >/dev/null 2>&1 || return 0
-  nft list chain "$family" filter DOCKER-USER >/dev/null 2>&1 || return 0
-  if ! nft list chain "$family" filter DOCKER-USER 2>/dev/null | grep -Fq 'jump SUF-DOCKER'; then
-    nft insert rule "$family" filter DOCKER-USER jump SUF-DOCKER comment "SUF-DOCKER-JUMP"
+  chain_out=$(nft list chain "$family" filter DOCKER-USER 2>/dev/null) || return 0
+  if ! grep -Fq 'jump SUF-DOCKER' <<<"$chain_out"; then
+    nft insert rule "$family" filter DOCKER-USER jump SUF-DOCKER comment "\"SUF-DOCKER-JUMP\""
   fi
 }
 
@@ -1440,24 +1562,33 @@ restore_docker_firewall_rules() {
 }
 
 clear_docker_nft_rules_for_port() {
-  local port=$1 protocol=$2 family handle
+  local port=$1 protocol=$2 family chain handle
   command -v nft >/dev/null 2>&1 || return 0
   for family in ip ip6; do
-    nft list chain "$family" filter DOCKER-USER >/dev/null 2>&1 || continue
-    while IFS= read -r handle; do
-      [[ -n $handle ]] || continue
-      nft delete rule "$family" filter DOCKER-USER handle "$handle" 2>/dev/null || true
-    done < <(
-      nft -a list chain "$family" filter DOCKER-USER 2>/dev/null | awk -v port="$port" -v proto="$protocol" '
-        index($0, "SUF-DOCKER-ALLOW-") && index($0, "-" port "-" proto "\"") ||
-        index($0, "SUF-DOCKER-DROP-" port "-" proto "\"") ||
-        index($0, "SUF-DOCKER-DROP-" port "-" proto "-") {
-          for (i = 1; i < NF; i++) {
-            if ($i == "handle") print $(i + 1)
+    for chain in DOCKER-USER SUF-DOCKER; do
+      nft list chain "$family" filter "$chain" >/dev/null 2>&1 || continue
+      while IFS= read -r handle; do
+        [[ -n $handle ]] || continue
+        nft delete rule "$family" filter "$chain" handle "$handle" 2>/dev/null || true
+      done < <(
+        nft -a list chain "$family" filter "$chain" 2>/dev/null | awk -v port="$port" -v proto="$protocol" -v chain="$chain" '
+          {
+            match_suf = (index($0, "SUF-DOCKER-ALLOW-") && index($0, "-" port "-" proto "\"")) || \
+                        index($0, "SUF-DOCKER-DROP-" port "-" proto "\"") || \
+                        index($0, "SUF-DOCKER-DROP-" port "-" proto "-")
+            match_legacy = (chain == "SUF-DOCKER") && \
+                           (index($0, "comment \"SUF-DOCKER-ALLOW\"") || index($0, "comment \"SUF-DOCKER-DROP\"")) && \
+                           ($0 ~ ("(^|[[:space:]])" proto "([[:space:]]|$)")) && \
+                           ($0 ~ ("proto-dst[[:space:]]+" port "([[:space:]]|$)"))
+            if (match_suf || match_legacy) {
+              for (i = 1; i < NF; i++) {
+                if ($i == "handle") print $(i + 1)
+              }
+            }
           }
-        }
-      '
-    )
+        '
+      )
+    done
   done
 }
 
@@ -1514,15 +1645,19 @@ remove_docker_source_rules_for_port() {
 }
 
 manage_docker_source_rules() {
-  local index=0 source port protocol choice selected tmp
+  local line_no=0 index=0 source port protocol choice selected target_line tmp
+  local -a line_numbers=() entries=()
   printf 'Docker 端口来源限制记录（%s）：\n' "$DOCKER_RULES_FILE"
   if [[ ! -s $DOCKER_RULES_FILE ]]; then
     printf '  当前没有已保存的 Docker 端口来源限制规则。\n'
     return 0
   fi
-  while IFS='|' read -r source port protocol; do
+  while IFS='|' read -r source port protocol || [[ -n ${source:-} ]]; do
+    line_no=$((line_no + 1))
     [[ -n ${source:-} && -n ${port:-} && -n ${protocol:-} ]] || continue
     index=$((index + 1))
+    line_numbers+=("$line_no")
+    entries+=("${source}|${port}|${protocol}")
     printf '  [%d] 来源：%s  目标：%s/%s\n' "$index" "$source" "$port" "$protocol"
   done <"$DOCKER_RULES_FILE"
   ((index > 0)) || { printf '  当前没有已保存的 Docker 端口来源限制规则。\n'; return 0; }
@@ -1532,12 +1667,13 @@ manage_docker_source_rules() {
   [[ -n $choice ]] || return 0
   [[ $choice =~ ^[0-9]+$ ]] && ((10#$choice >= 1 && 10#$choice <= index)) || die "编号无效。"
   choice=$((10#$choice))
-  selected=$(sed -n "${choice}p" "$DOCKER_RULES_FILE")
+  selected=${entries[$((choice - 1))]}
+  target_line=${line_numbers[$((choice - 1))]}
   IFS='|' read -r source port protocol <<<"$selected"
   confirm "确认删除 Docker 来源限制 [${choice}]（${source} -> ${port}/${protocol}）吗？" || die "取消删除。"
 
   tmp=$(mktemp)
-  sed "${choice}d" "$DOCKER_RULES_FILE" >"$tmp"
+  sed "${target_line}d" "$DOCKER_RULES_FILE" >"$tmp"
   install -m 600 -o root -g root "$tmp" "$DOCKER_RULES_FILE"
   rm -f "$tmp"
 
@@ -1548,7 +1684,8 @@ manage_docker_source_rules() {
 }
 
 apply_docker_source_restriction_nft() {
-  local source=$1 port=$2 protocol=$3 family opposite address_expr allow_comment drop_comment
+  local source=$1 port=$2 protocol=$3 family opposite allow_comment drop_comment chain_out return_handle
+  local -a address_expr=()
   [[ $source == *:* ]] && family=ip6 || family=ip
   [[ $family == ip6 ]] && opposite=ip || opposite=ip6
   nft list chain "$family" filter DOCKER-USER >/dev/null 2>&1 || return 2
@@ -1556,9 +1693,8 @@ apply_docker_source_restriction_nft() {
   ensure_docker_nft_jump "$family"
   if nft list chain "$family" filter SUF-DOCKER >/dev/null 2>&1; then
     ensure_docker_nft_established_rule "$family" SUF-DOCKER "SUF-DOCKER-ESTABLISHED"
-  else
-    ensure_docker_nft_established_rule "$family" DOCKER-USER "SUF-DOCKER-ESTABLISHED"
   fi
+  ensure_docker_nft_established_rule "$family" DOCKER-USER "SUF-DOCKER-ESTABLISHED"
 
   if [[ $family == ip6 ]]; then
     address_expr=(ip6 saddr "$source")
@@ -1568,14 +1704,21 @@ apply_docker_source_restriction_nft() {
   allow_comment="SUF-DOCKER-ALLOW-${source}-${port}-${protocol}"
   drop_comment="SUF-DOCKER-DROP-${port}-${protocol}"
 
-  # Native nft rules are required when iptables-nft reports a chain as
-  # incompatible.  Insert the drop first, then put each whitelist entry in
-  # front of it so repeated calls remain additive.
-  if ! nft list chain "$family" filter DOCKER-USER 2>/dev/null | grep -Fq "comment \"${drop_comment}\""; then
-    nft insert rule "$family" filter DOCKER-USER ct state new meta l4proto "$protocol" ct original proto-dst "$port" counter drop comment "$drop_comment"
+  # Insert the whitelist entry BEFORE adding any drop rule so a failed insert
+  # can never leave an allowed source blocked, and place the drop rule right
+  # before the trailing return so all whitelist entries stay ahead of it.
+  chain_out=$(nft -a list chain "$family" filter DOCKER-USER 2>/dev/null || true)
+  if ! grep -Fq "comment \"${allow_comment}\"" <<<"$chain_out"; then
+    nft insert rule "$family" filter DOCKER-USER "${address_expr[@]}" ct status dnat meta l4proto "$protocol" ct original proto-dst "$port" counter accept comment "\"${allow_comment}\""
+    chain_out=$(nft -a list chain "$family" filter DOCKER-USER 2>/dev/null || true)
   fi
-  if ! nft list chain "$family" filter DOCKER-USER 2>/dev/null | grep -Fq "comment \"${allow_comment}\""; then
-    nft insert rule "$family" filter DOCKER-USER "${address_expr[@]}" meta l4proto "$protocol" ct original proto-dst "$port" counter accept comment "$allow_comment"
+  if ! grep -Fq "comment \"SUF-DOCKER-DROP-${port}-${protocol}" <<<"$chain_out"; then
+    return_handle=$(printf '%s\n' "$chain_out" | awk '/[[:space:]]return([[:space:]]|$)/ { for (i = 1; i < NF; i++) if ($i == "handle") { print $(i + 1); exit } }')
+    if [[ -n $return_handle ]]; then
+      nft insert rule "$family" filter DOCKER-USER handle "$return_handle" ct status dnat ct state new meta l4proto "$protocol" ct original proto-dst "$port" counter drop comment "\"${drop_comment}\""
+    else
+      nft add rule "$family" filter DOCKER-USER ct status dnat ct state new meta l4proto "$protocol" ct original proto-dst "$port" counter drop comment "\"${drop_comment}\""
+    fi
   fi
 
   # A whitelist for one address family must not leave the other published
@@ -1585,11 +1728,13 @@ apply_docker_source_restriction_nft() {
 }
 
 apply_docker_source_restriction() {
-  local source=$1 port=$2 protocol=$3 firewall allow_rule drop_rule established_rule
+  local source=$1 port=$2 protocol=$3 firewall
+  local -a allow_rule=() drop_rule=() established_rule=()
 
   # Docker publishes ports through FORWARD/DOCKER, so UFW INPUT rules do not
   # reliably see that traffic.  DOCKER-USER is evaluated before Docker's own
-  # accept rules; --ctorigdstport matches the host port before DNAT.
+  # accept rules; --ctstatus DNAT + --ctorigdstport matches published ports
+  # before DNAT without blocking outbound container traffic.
   if [[ $source == *:* ]]; then
     firewall=ip6tables
   else
@@ -1612,26 +1757,61 @@ apply_docker_source_restriction() {
   if ! "$firewall" -C SUF-DOCKER "${established_rule[@]}" >/dev/null 2>&1; then
     "$firewall" -I SUF-DOCKER 1 "${established_rule[@]}"
   fi
-  allow_rule=(-s "$source" -p "$protocol" -m conntrack --ctorigdstport "$port" -m comment --comment SUF-DOCKER-ALLOW -j ACCEPT)
-  drop_rule=(-p "$protocol" -m conntrack --ctstate NEW --ctorigdstport "$port" -m comment --comment SUF-DOCKER-DROP -j DROP)
+  allow_rule=(-s "$source" -p "$protocol" -m conntrack --ctstatus DNAT --ctorigdstport "$port" -m comment --comment SUF-DOCKER-ALLOW -j ACCEPT)
+  drop_rule=(-p "$protocol" -m conntrack --ctstatus DNAT --ctstate NEW --ctorigdstport "$port" -m comment --comment SUF-DOCKER-DROP -j DROP)
 
+  # Insert allow before appending drop so a failure never leaves the allowed source dropped.
+  if ! "$firewall" -C SUF-DOCKER "${allow_rule[@]}" >/dev/null 2>&1; then
+    "$firewall" -I SUF-DOCKER 1 "${allow_rule[@]}"
+  fi
   if ! "$firewall" -C SUF-DOCKER "${drop_rule[@]}" >/dev/null 2>&1; then
     "$firewall" -A SUF-DOCKER "${drop_rule[@]}"
   fi
-  if ! "$firewall" -C SUF-DOCKER "${allow_rule[@]}" >/dev/null 2>&1; then
-    # Put every allow before the chain's final drop so multiple whitelist
-    # entries remain additive instead of blocking an earlier source.
-    "$firewall" -I SUF-DOCKER 1 "${allow_rule[@]}"
+}
+
+docker_port_is_published() {
+  local port=$1 protocol=$2
+  command -v docker >/dev/null 2>&1 || return 1
+  docker ps --format '{{.Ports}}' 2>/dev/null |
+    awk -v pat=":${port}->[^,[:space:]]*/${protocol}([,[:space:]]|$)" '$0 ~ pat { found = 1 } END { exit !found }'
+}
+
+ufw_ssh_client_covered_after_restrict() {
+  local ssh_port=$1 client_ip=$2 new_source=$3 added_out line existing_src
+  [[ -n $client_ip ]] || return 1
+  if ip_matches_source "$client_ip" "$new_source"; then
+    return 0
   fi
+  added_out=$(ufw show added 2>/dev/null || true)
+  while IFS= read -r line; do
+    if [[ $line =~ ^ufw[[:space:]]+(allow|limit)[[:space:]]+from[[:space:]]+([^[:space:]]+)[[:space:]]+to[[:space:]]+any[[:space:]]+port[[:space:]]+${ssh_port}([[:space:]]+proto[[:space:]]+tcp)?([[:space:]]|$) ]]; then
+      existing_src=${BASH_REMATCH[2]}
+      if ip_matches_source "$client_ip" "$existing_src"; then
+        return 0
+      fi
+    fi
+  done <<<"$added_out"
+  return 1
 }
 
 ufw_allow_source_to_port() {
-  local source port protocol firewall
+  local source port protocol firewall active_ssh_port="" client_ip=""
   require_ufw
   read -r -p "允许的来源 IP 或 CIDR：" source
   valid_ip_or_cidr "$source" || die "IP/CIDR 格式无效（例如 1.2.3.4、1.2.3.0/24、2001:db8::/32）。"
   port=$(prompt_port 22 "要限制来源的端口")
   protocol=$(prompt_protocol)
+
+  if [[ $protocol == tcp ]] && find_sshd_bin >/dev/null 2>&1; then
+    active_ssh_port=$(current_ssh_port)
+    if [[ -n $active_ssh_port && $((10#$port)) -eq $((10#$active_ssh_port)) ]]; then
+      client_ip=$(current_ssh_client_ip || true)
+      if ! ufw_ssh_client_covered_after_restrict "$active_ssh_port" "$client_ip" "$source"; then
+        warn "警告：限制端口 TCP/${port} 仅允许来源 ${source} 并删除广泛放行规则后，当前 SSH 会话（来源 ${client_ip:-未知}）将失去访问权限，可能导致失联！"
+        confirm "确认仍要应用可能切断当前 SSH 访问的来源限制吗？" || die "已取消操作，未修改 UFW 规则。"
+      fi
+    fi
+  fi
 
   # UFW performs the final IPv4/IPv6 and CIDR validation.
   ufw allow from "$source" to any port "$port" proto "$protocol" comment '仅限指定来源'
@@ -1644,12 +1824,23 @@ ufw_allow_source_to_port() {
   fi
   if docker_user_chain_exists "$firewall"; then
     if ! apply_docker_source_restriction "$source" "$port" "$protocol"; then
-      die "UFW 规则已添加，但 Docker-USER 规则写入失败；Docker 端口仍可能绕过来源限制。请检查 ${firewall} conntrack 支持后重试。"
+      warn "UFW 规则已添加，但 ${firewall} DOCKER-USER 规则写入失败；若 ${port}/${protocol} 为 Docker 发布端口，仍可能绕过来源限制，请检查 ${firewall}/nft conntrack 支持。"
+    else
+      remember_docker_source_rule "$source" "$port" "$protocol"
+      warn "已同步限制 Docker 发布端口：${firewall} DOCKER-USER（按原始目标端口匹配）。"
     fi
-    remember_docker_source_rule "$source" "$port" "$protocol"
-    warn "已同步限制 Docker 发布端口：${firewall} DOCKER-USER（按原始目标端口匹配）。"
   elif command -v docker >/dev/null 2>&1; then
-    die "检测到 Docker，但 ${firewall} 的 DOCKER-USER 链不可用；UFW 规则不能限制 Docker 转发流量。请启动 Docker 后重试。"
+    if [[ $firewall == ip6tables ]] && docker_user_chain_exists iptables; then
+      if docker_port_is_published "$port" "$protocol"; then
+        warn "检测到 Docker 仅启用了 IPv4 DOCKER-USER 链，未找到 ip6tables DOCKER-USER；IPv6 来源限制仅作用于宿主机 UFW，请核对 Docker IPv6 端口发布配置。"
+      else
+        info "Docker 未启用 IPv6 DOCKER-USER 链，且 ${port}/${protocol} 非 Docker 发布端口；已仅应用宿主机 UFW IPv6 规则。"
+      fi
+    elif docker_port_is_published "$port" "$protocol"; then
+      warn "检测到 ${port}/${protocol} 为 Docker 发布端口，但 ${firewall} 的 DOCKER-USER 链不可用；UFW 规则不能限制 Docker 转发流量，请检查 Docker 防火墙状态。"
+    else
+      warn "检测到系统已安装 Docker，但 ${firewall} 的 DOCKER-USER 链不可用；本次规则仅作用于宿主机 UFW。"
+    fi
   fi
   ok "已限制为 ${source} 可访问 ${port}/${protocol}。"
 }
@@ -1675,13 +1866,15 @@ ufw_delete_saved_rule_command() {
 }
 
 ufw_has_broad_ssh_rule() {
-  local ssh_port=$1
-  ufw show added 2>/dev/null | grep -Eq "^ufw (allow|limit) (${ssh_port}/tcp|${ssh_port})([[:space:]]|$)"
+  local ssh_port=$1 added_out
+  added_out=$(ufw show added 2>/dev/null || true)
+  grep -Eq "^ufw (allow|limit) (${ssh_port}/tcp|${ssh_port})([[:space:]]|$)" <<<"$added_out"
 }
 
 ufw_has_any_ssh_rule() {
-  local ssh_port=$1
-  ufw show added 2>/dev/null | grep -Eq "^ufw (allow|limit) ((${ssh_port}/tcp|${ssh_port})([[:space:]]|$)|from [^[:space:]]+ to any port ${ssh_port}( proto tcp)?([[:space:]]|$))"
+  local ssh_port=$1 added_out
+  added_out=$(ufw show added 2>/dev/null || true)
+  grep -Eq "^ufw (allow|limit) ((${ssh_port}/tcp|${ssh_port})([[:space:]]|$)|from [^[:space:]]+ to any port ${ssh_port}( proto tcp)?([[:space:]]|$))" <<<"$added_out"
 }
 
 ufw_rule_matches_ssh_port() {
@@ -1702,11 +1895,12 @@ ufw_warn_if_deleting_ssh_rule() {
 }
 
 ufw_delete_numbered_rule() {
-  local number selected matched_line
+  local number selected matched_line numbered_out
   local -a added_rules=()
   require_ufw
   show_ufw_rules
-  if ! ufw status numbered 2>/dev/null | grep -Eq '^\[[[:space:]]*[0-9]+\][[:space:]]+'; then
+  numbered_out=$(ufw status numbered 2>/dev/null || true)
+  if ! grep -Eq '^\[[[:space:]]*[0-9]+\][[:space:]]+' <<<"$numbered_out"; then
     mapfile -t added_rules < <(ufw_show_added_sorted)
     ((${#added_rules[@]} > 0)) || die "当前没有可删除的 UFW 规则。"
     printf '当前没有系统编号，以下为本次显示的临时编号（不是持久化编号）：\n'
@@ -1784,25 +1978,36 @@ ufw_find_added_rule_for_number() {
         printf '%s\n' "$added_line"
         return 0
       }
-    else
+    elif [[ $target == */* ]]; then
+      local prefix
       port=${target%%/*}
       protocol=${target##*/}
-      [[ $added_line == "ufw ${action} from ${source} to any port ${port} proto ${protocol}"* ]] && {
+      prefix="ufw ${action} from ${source} to any port ${port} proto ${protocol}"
+      if [[ $added_line == "$prefix" || $added_line == "$prefix "* ]]; then
         printf '%s\n' "$added_line"
         return 0
-      }
+      fi
+    else
+      local prefix
+      port=$target
+      prefix="ufw ${action} from ${source} to any port ${port}"
+      if [[ $added_line == "$prefix" || ($added_line == "$prefix "* && $added_line != "$prefix proto "*) ]]; then
+        printf '%s\n' "$added_line"
+        return 0
+      fi
     fi
   done < <(ufw show added 2>/dev/null || true)
   return 1
 }
 
 ufw_update_numbered_rule_comment() {
-  local number selected comment default_comment='受 SUF 管理的服务' rule_without_comment
+  local number selected comment default_comment='受 SUF 管理的服务' rule_without_comment numbered_out
   local -a added_rules=() rule_parts=()
   require_ufw
   show_ufw_rules
 
-  if ufw status numbered 2>/dev/null | grep -Eq '^\[[[:space:]]*[0-9]+\][[:space:]]+'; then
+  numbered_out=$(ufw status numbered 2>/dev/null || true)
+  if grep -Eq '^\[[[:space:]]*[0-9]+\][[:space:]]+' <<<"$numbered_out"; then
     read -r -p "要修改备注的 UFW 规则编号：" number
     [[ $number =~ ^[0-9]+$ ]] && ((10#$number > 0)) || die "规则编号无效。"
     selected=$(ufw_find_added_rule_for_number "$number") ||
@@ -1853,7 +2058,7 @@ ufw_delete_port_rules() {
     while IFS= read -r number; do
       [[ -n $number ]] && numbers+=("$number")
     done < <(
-      ufw status numbered | sed -nE "s/^\\[[[:space:]]*([0-9]+)\\][[:space:]]+${port}\\/${protocol}( \\(v6\\))?([[:space:]].*)?$/\\1/p"
+      ufw status numbered | sed -nE "s/^\\[[[:space:]]*([0-9]+)\\][[:space:]]+${port}(\\/${protocol})?( \\(v6\\))?[[:space:]]+.*$/\\1/p"
     )
   done
   if ((${#numbers[@]} > 0)); then
@@ -1875,8 +2080,9 @@ ufw_delete_port_rules() {
     # by their saved command instead of trying to delete nonexistent numbers.
     while IFS= read -r line; do
       for protocol in $protocols; do
-        if [[ $line =~ ^ufw[[:space:]](allow|limit)[[:space:]]${port}/${protocol}([[:space:]]|$) ]] ||
-           [[ $line =~ ^ufw[[:space:]]allow[[:space:]]from[[:space:]].*[[:space:]]to[[:space:]]any[[:space:]]port[[:space:]]${port}[[:space:]]proto[[:space:]]${protocol}([[:space:]]|$) ]]; then
+        if [[ $line =~ ^ufw[[:space:]](allow|limit)[[:space:]]${port}(/${protocol})?([[:space:]]|$) ]] ||
+           [[ $line =~ ^ufw[[:space:]]allow[[:space:]]from[[:space:]].*[[:space:]]to[[:space:]]any[[:space:]]port[[:space:]]${port}[[:space:]]proto[[:space:]]${protocol}([[:space:]]|$) ]] ||
+           { [[ $line =~ ^ufw[[:space:]]allow[[:space:]]from[[:space:]].*[[:space:]]to[[:space:]]any[[:space:]]port[[:space:]]${port}([[:space:]]|$) ]] && [[ ! $line =~ [[:space:]]proto[[:space:]] ]]; }; then
           added_rules+=("$line")
           break
         fi
@@ -1901,7 +2107,7 @@ ufw_delete_port_rules() {
 }
 
 ufw_update_port_comment() {
-  local port protocol comment default_comment='' line attempts
+  local port protocol comment default_comment='' line
   local -a protocols_present=()
   require_ufw
 
@@ -1925,15 +2131,12 @@ ufw_update_port_comment() {
   default_comment=${default_comment:-受 SUF 管理的服务}
   comment=$(prompt_ufw_comment "$default_comment")
 
+  # Update comment in place without deleting existing allow rules first.
   for protocol in tcp udp; do
     if printf '%s\n' "${protocols_present[@]}" | grep -qx "$protocol"; then
-      attempts=0
-      while ufw show added | grep -Eq "^ufw allow ${port}/${protocol}([[:space:]]|$)"; do
-        ((attempts += 1))
-        ((attempts <= 20)) || die "${port}/${protocol} 规则过多，请通过编号规则菜单人工处理。"
-        ufw --force delete allow "${port}/${protocol}" || die "删除旧的 ${port}/${protocol} 规则失败。"
-      done
-      ufw allow "${port}/${protocol}" comment "$comment"
+      if ! ufw allow "${port}/${protocol}" comment "$comment"; then
+        die "更新 ${port}/${protocol} 备注失败，原有规则未删除。"
+      fi
     fi
   done
   ok "端口 ${port} 的 TCP/UDP 备注已更新为：${comment}。"
@@ -1941,7 +2144,8 @@ ufw_update_port_comment() {
 }
 
 ufw_is_active() {
-  command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active$'
+  command -v ufw >/dev/null 2>&1 &&
+    ufw status 2>/dev/null | awk '$0 == "Status: active" { active = 1 } END { exit !active }'
 }
 
 enable_ufw_service() {
@@ -1960,7 +2164,9 @@ enable_ufw_service() {
     info "检测到 UFW 已有 TCP/${ssh_port} 的放行/限速规则，直接沿用。"
   elif ufw_has_any_ssh_rule "$ssh_port"; then
     if [[ -n $source_ip ]]; then
-      if ! ufw show added 2>/dev/null | grep -Fq "from ${source_ip} to any port ${ssh_port}"; then
+      local added_out
+      added_out=$(ufw show added 2>/dev/null || true)
+      if ! grep -Fq "from ${source_ip} to any port ${ssh_port}" <<<"$added_out"; then
         info "检测到 TCP/${ssh_port} 已设置来源限制，为当前 SSH 来源 ${source_ip} 补充临时访问权限防锁死。"
         ufw insert 1 allow from "$source_ip" to any port "$ssh_port" proto tcp comment '当前 SSH 客户端'
       fi
@@ -2029,7 +2235,7 @@ uninstall_ufw_service() {
 backup_fail2ban_jail() {
   local jail_file=$1 backup_file
   [[ -e $jail_file ]] || return 0
-  mkdir -p "${BACKUP_ROOT}/fail2ban"
+  install -d -m 700 -o root -g root "$BACKUP_ROOT" "${BACKUP_ROOT}/fail2ban"
   backup_file="${BACKUP_ROOT}/fail2ban/suf.$(date +%Y%m%d-%H%M%S).local"
   cp -a "$jail_file" "$backup_file"
   printf '%s\n' "$backup_file"
@@ -2074,7 +2280,8 @@ fail2ban_jail_value() {
 }
 
 merge_fail2ban_ignoreip() {
-  local existing="" client_ip="" raw_tokens=() item merged=()
+  local existing="" client_ip="" raw_client="" arg item
+  local -a raw_tokens=() parsed_items=() merged=()
   if [[ -r $FAIL2BAN_JAIL_FILE ]]; then
     existing=$(awk '
       /^[[:space:]]*[#;]/ { next }
@@ -2087,24 +2294,31 @@ merge_fail2ban_ignoreip() {
       END { print out }
     ' "$FAIL2BAN_JAIL_FILE")
   fi
+  if [[ -n ${SSH_CONNECTION:-} ]]; then
+    raw_client=${SSH_CONNECTION%% *}
+  elif [[ -n ${SSH_CLIENT:-} ]]; then
+    raw_client=${SSH_CLIENT%% *}
+  fi
+  raw_client=${raw_client#[}
+  raw_client=${raw_client%]}
+  raw_client=${raw_client%%\%*}
   client_ip=$(current_ssh_client_ip || true)
   raw_tokens=("127.0.0.1/8" "::1")
   if [[ -n $existing ]]; then
-    for item in $existing; do
-      raw_tokens+=("$item")
-    done
+    read -r -a parsed_items <<<"$existing"
+    raw_tokens+=("${parsed_items[@]}")
   fi
-  for item in "$@"; do
-    item=${item//,/ }
-    for item in $item; do
-      raw_tokens+=("$item")
-    done
+  for arg in "$@"; do
+    arg=${arg//,/ }
+    parsed_items=()
+    read -r -a parsed_items <<<"$arg"
+    ((${#parsed_items[@]} > 0)) && raw_tokens+=("${parsed_items[@]}")
   done
+  if [[ $raw_client =~ ^::[fF]{4}:([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+    raw_tokens+=("$raw_client" "${BASH_REMATCH[1]}")
+  fi
   if [[ -n $client_ip ]]; then
     raw_tokens+=("$client_ip")
-    if [[ $client_ip =~ ^::[fF]{4}:([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-      raw_tokens+=("${BASH_REMATCH[1]}")
-    fi
   fi
   for item in "${raw_tokens[@]}"; do
     [[ -n $item ]] || continue
@@ -2121,7 +2335,8 @@ merge_fail2ban_ignoreip() {
 }
 
 prompt_fail2ban_ignoreip() {
-  local default_ignoreip=$1 raw token valid_tokens=()
+  local default_ignoreip=$1 raw token
+  local -a raw_items=() valid_tokens=()
   while true; do
     if ! read -r -p "白名单 IP（空格分隔，含当前连接保护）[${default_ignoreip}]：" raw; then
       printf '\n' >&2
@@ -2129,9 +2344,12 @@ prompt_fail2ban_ignoreip() {
     fi
     raw=${raw:-$default_ignoreip}
     raw=${raw//,/ }
+    raw_items=()
+    read -r -a raw_items <<<"$raw"
     valid_tokens=()
     local all_ok=1
-    for token in $raw; do
+    for token in "${raw_items[@]:-}"; do
+      [[ -n $token ]] || continue
       if ! valid_ip_or_cidr "$token"; then
         warn "白名单 IP 格式无效：${token}。"
         all_ok=0
@@ -2345,7 +2563,9 @@ install_fail2ban_service() {
 
 ensure_fail2ban_systemd_backend() {
   local ignoreip_list client_ip ssh_port tmp
+  local journal_match="_SYSTEMD_UNIT=ssh.service + _SYSTEMD_UNIT=sshd.service + _COMM=sshd + _COMM=sshd-session"
   mkdir -p "$FAIL2BAN_JAIL_DIR"
+  [[ -n ${SSHD_BIN:-} ]] || SSHD_BIN=$(find_sshd_bin 2>/dev/null || true)
   client_ip=$(current_ssh_client_ip || true)
   ignoreip_list=$(merge_fail2ban_ignoreip)
   ssh_port=$(current_ssh_port 2>/dev/null || printf '%s\n' "$DEFAULT_SSH_PORT")
@@ -2361,20 +2581,26 @@ ensure_fail2ban_systemd_backend() {
 enabled = true
 port = ${ssh_port}
 backend = systemd
-journalmatch = _SYSTEMD_UNIT=ssh.service + _SYSTEMD_UNIT=sshd.service + _COMM=sshd + _COMM=sshd-session
+journalmatch = ${journal_match}
 ignoreip = ${ignoreip_list}
 EOF
     chmod 600 "$FAIL2BAN_JAIL_FILE"
     chown root:root "$FAIL2BAN_JAIL_FILE"
-  elif [[ -n $client_ip ]]; then
+  else
     tmp=$(mktemp)
-    awk -v new_ignore="$ignoreip_list" '
-      BEGIN { in_sshd = 0; seen_sshd = 0; wrote_ignore = 0 }
+    awk -v new_port="$ssh_port" -v new_journal="$journal_match" -v new_ignore="$ignoreip_list" '
+      BEGIN {
+        in_sshd = 0; seen_sshd = 0
+        wrote_port = 0; wrote_backend = 0; wrote_journal = 0; wrote_ignore = 0
+      }
+      function flush_missing() {
+        if (!wrote_port)    { print "port = " new_port; wrote_port = 1 }
+        if (!wrote_backend) { print "backend = systemd"; wrote_backend = 1 }
+        if (!wrote_journal) { print "journalmatch = " new_journal; wrote_journal = 1 }
+        if (!wrote_ignore)  { print "ignoreip = " new_ignore; wrote_ignore = 1 }
+      }
       /^[[:space:]]*\[/ {
-        if (in_sshd && !wrote_ignore) {
-          print "ignoreip = " new_ignore
-          wrote_ignore = 1
-        }
+        if (in_sshd) flush_missing()
         section = $0
         sub(/^[[:space:]]*\[/, "", section)
         sub(/\].*$/, "", section)
@@ -2383,21 +2609,31 @@ EOF
         print
         next
       }
+      in_sshd && tolower($0) ~ /^[[:space:]]*port[[:space:]]*=/ {
+        if (!wrote_port) { print "port = " new_port; wrote_port = 1 }
+        next
+      }
+      in_sshd && tolower($0) ~ /^[[:space:]]*backend[[:space:]]*=/ {
+        if (!wrote_backend) { print "backend = systemd"; wrote_backend = 1 }
+        next
+      }
+      in_sshd && tolower($0) ~ /^[[:space:]]*journalmatch[[:space:]]*=/ {
+        if (!wrote_journal) { print "journalmatch = " new_journal; wrote_journal = 1 }
+        next
+      }
       in_sshd && tolower($0) ~ /^[[:space:]]*ignoreip[[:space:]]*=/ {
-        if (!wrote_ignore) {
-          print "ignoreip = " new_ignore
-          wrote_ignore = 1
-        }
+        if (!wrote_ignore) { print "ignoreip = " new_ignore; wrote_ignore = 1 }
         next
       }
       { print }
       END {
-        if (in_sshd && !wrote_ignore) {
-          print "ignoreip = " new_ignore
+        if (in_sshd) {
+          flush_missing()
         } else if (!seen_sshd) {
           print ""
           print "[sshd]"
-          print "ignoreip = " new_ignore
+          print "enabled = true"
+          flush_missing()
         }
       }
     ' "$FAIL2BAN_JAIL_FILE" >"$tmp"
@@ -2535,12 +2771,28 @@ uninstall_fail2ban_service() {
   ok "Fail2ban 软件包已移除，配置文件仍保留。"
 }
 
+latest_ssh_backup_dir() {
+  local candidate latest=""
+  [[ -d $BACKUP_ROOT ]] || return 1
+  for candidate in "$BACKUP_ROOT"/[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]/sshd_config; do
+    [[ -f $candidate ]] || continue
+    latest=${candidate%/sshd_config}
+  done
+  if [[ -n $latest ]]; then
+    printf '%s\n' "$latest"
+    return 0
+  fi
+  if [[ -f ${BACKUP_ROOT}/original-state/sshd_config ]]; then
+    printf '%s\n' "${BACKUP_ROOT}/original-state"
+    return 0
+  fi
+  return 1
+}
+
 restore_latest_ssh_backup() {
   local backup_dir
   ensure_openssh
-  [[ -d $BACKUP_ROOT ]] || die "没有找到 SSH 配置备份。"
-  backup_dir=$(find "$BACKUP_ROOT" -mindepth 2 -maxdepth 2 -type f -name sshd_config -printf '%h\n' 2>/dev/null | sort | tail -n 1)
-  [[ -n $backup_dir ]] || die "没有找到 SSH 配置备份。"
+  backup_dir=$(latest_ssh_backup_dir) || die "没有找到 SSH 配置备份。"
   warn "将恢复最新备份：${backup_dir}"
   confirm "确认恢复吗？" || die "取消操作。"
   restore_ssh_backup "$backup_dir"
@@ -2776,7 +3028,7 @@ security_initialization_wizard() {
   confirm "已经放行或服务器没有外部安全组吗？" || die "未确认云防火墙，取消操作。"
 
   apt_install ufw fail2ban python3-systemd
-  show_listening_ports
+  show_listening_ports no
   ufw default deny incoming
   ufw default allow outgoing
   ufw allow "${target_port}/tcp" comment 'SUF SSH 管理'

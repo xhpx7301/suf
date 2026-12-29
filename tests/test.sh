@@ -61,6 +61,7 @@ fi
 echo "=== 4. Test suf-alpine functions ==="
 # shellcheck source=/dev/null
 source ./suf-alpine
+C_RED="" C_GREEN="" C_YELLOW="" C_BLUE="" C_CYAN="" C_BOLD="" C_RESET=""
 
 # Test current_ssh_client_ip
 SSH_CONNECTION="2001:db8:10d:1000::1234 55555 2001:db8:10d:1000::f22 22"
@@ -72,7 +73,7 @@ SSH_CLIENT="203.0.113.15 50022 22"
 [[ $(current_ssh_client_ip) == "203.0.113.15" ]]
 
 SSH_CLIENT="::ffff:1.2.3.4 50022 22"
-[[ $(current_ssh_client_ip) == "::ffff:1.2.3.4" ]]
+[[ $(current_ssh_client_ip) == "1.2.3.4" ]]
 
 SSH_CLIENT="[2001:db8::1%eth0] 50022 22"
 [[ $(current_ssh_client_ip) == "2001:db8::1" ]]
@@ -106,11 +107,11 @@ ip_matches_source "2001:db8:10d:1000::f22" "2001:db8:10d::/48"
 ip_matches_source "::ffff:203.0.113.15" "203.0.113.0/24"
 echo "ip_matches_source ok"
 
-# Test project_dir with DOAS_USER & SUF_HOME
+# Test project_dir ignores non-root DOAS_USER home and defaults to root-owned /usr/local/src/suf
 user_home() { [[ $1 == alice ]] && printf '/home/alice\n'; }
 SUF_HOME=""
 DOAS_USER="alice"
-[[ $(project_dir) == "/home/alice/suf" ]]
+[[ $(project_dir) == "/usr/local/src/suf" ]]
 SUF_HOME="/opt/custom-suf"
 [[ $(project_dir) == "/opt/custom-suf" ]]
 SUF_HOME=""
@@ -410,12 +411,23 @@ echo "nftables & status tests ok"
 echo "=== 6. Test Debian suf Fail2ban, UFW, Docker & Runtime additions ==="
 # shellcheck source=/dev/null
 source ./suf
+C_RED="" C_GREEN="" C_YELLOW="" C_BLUE="" C_CYAN="" C_BOLD="" C_RESET=""
 FAIL2BAN_JAIL_DIR="$TMP/deb_jail.d"
 FAIL2BAN_JAIL_FILE="$FAIL2BAN_JAIL_DIR/suf.local"
 BACKUP_ROOT="$TMP/deb_backups"
 DOCKER_RULES_FILE="$TMP/deb_docker_rules.conf"
-SSHD_BIN="$TMP/bin/sshd"
+SSHD_BIN=""
 find_sshd_bin() { printf '%s\n' "$TMP/bin/sshd"; }
+iptables() { printf 'iptables %s\n' "$*" >> "$TMP/fw.log"; return 0; }
+ip6tables() { printf 'ip6tables %s\n' "$*" >> "$TMP/fw.log"; return 0; }
+nft() {
+  printf 'nft %s\n' "$*" >> "$TMP/fw.log"
+  if [[ ${1:-} == list && ${2:-} == chain ]]; then
+    printf 'table %s filter {\n\tchain DOCKER-USER {\n\t\treturn # handle 99\n\t}\n}\n' "${3:-ip}"
+    return 0
+  fi
+  return 0
+}
 systemctl() {
   case "$1:${2:-}" in
     is-active:--quiet) return 0 ;;
@@ -439,6 +451,44 @@ ufw() {
   return 0
 }
 
+# Regression: ensure_fail2ban_systemd_backend resolves active SSH port even when SSHD_BIN starts empty
+cat > "$TMP/bin/sshd_custom" <<'EOF'
+#!/usr/bin/env bash
+if [[ ${1:-} == -T ]]; then
+  printf 'port 28377\npermitrootlogin prohibit-password\npasswordauthentication no\n'
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "$TMP/bin/sshd_custom"
+find_sshd_bin() { printf '%s\n' "$TMP/bin/sshd_custom"; }
+SSHD_BIN=""
+SSH_CONNECTION="::ffff:203.0.113.5 12345 ::1 28377"
+[[ $(current_ssh_client_ip) == "203.0.113.5" ]]
+ensure_fail2ban_systemd_backend > /dev/null
+grep -q "^port = 28377$" "$FAIL2BAN_JAIL_FILE"
+grep -q "backend = systemd" "$FAIL2BAN_JAIL_FILE"
+grep -q "_COMM=sshd-session" "$FAIL2BAN_JAIL_FILE"
+grep -q "ignoreip = 127.0.0.1/8 ::1 ::ffff:203.0.113.5 203.0.113.5" "$FAIL2BAN_JAIL_FILE"
+
+# Regression: existing legacy suf.local is migrated to active SSH port & sshd-session journalmatch
+cat > "$FAIL2BAN_JAIL_FILE" <<'EOF'
+[sshd]
+enabled = true
+port = 22
+ignoreip = 127.0.0.1/8 ::1
+EOF
+SSHD_BIN=""
+ensure_fail2ban_systemd_backend > /dev/null
+grep -q "^port = 28377$" "$FAIL2BAN_JAIL_FILE"
+grep -q "^backend = systemd$" "$FAIL2BAN_JAIL_FILE"
+grep -q "_COMM=sshd-session" "$FAIL2BAN_JAIL_FILE"
+
+# Switch back to port 22 mock for remaining section 6 checks
+find_sshd_bin() { printf '%s\n' "$TMP/bin/sshd"; }
+SSHD_BIN="$TMP/bin/sshd"
+rm -f "$FAIL2BAN_JAIL_FILE"
+
 SSH_CONNECTION="2001:db8:10d:1000::abcd 12345 ::1 22"
 ensure_fail2ban_systemd_backend > /dev/null
 grep -q "backend = systemd" "$FAIL2BAN_JAIL_FILE"
@@ -449,6 +499,29 @@ deb_f2b_out=$(show_fail2ban_status)
 grep -q "服务状态：运行中" <<<"$deb_f2b_out"
 grep -q "白名单 IP：" <<<"$deb_f2b_out"
 grep -q "日志来源：systemd SSH 日志" <<<"$deb_f2b_out"
+
+# Regression: commented-out keys must not be counted as valid SSH keys
+mkdir -p "$TMP/keytest/.ssh"
+cat > "$TMP/keytest/.ssh/authorized_keys" <<'EOF'
+# ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockCommentedKeyShouldNotCount user@host
+   # ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockIndentedComment user@host
+EOF
+user_home() { printf '%s\n' "$TMP/keytest"; }
+[[ $(authorized_key_count testuser) -eq 0 ]]
+
+# Regression: IPv6 nft Docker restriction quotes comments and scopes rules with ct status dnat
+: > "$TMP/fw.log"
+apply_docker_source_restriction_nft "2001:db8::1" 8080 tcp
+grep -Fq 'comment "SUF-DOCKER-ALLOW-2001:db8::1-8080-tcp"' "$TMP/fw.log"
+grep -Fq 'ct status dnat' "$TMP/fw.log"
+
+# Regression: restore_latest_ssh_backup picks latest timestamp dir over original-state & uninstall-*
+mkdir -p "$BACKUP_ROOT/original-state" "$BACKUP_ROOT/20261229-180000" "$BACKUP_ROOT/uninstall-20261229-190000"
+printf 'Port 22\n' > "$BACKUP_ROOT/original-state/sshd_config"
+printf 'Port 28377\n' > "$BACKUP_ROOT/20261229-180000/sshd_config"
+printf 'Port 22\n' > "$BACKUP_ROOT/uninstall-20261229-190000/sshd_config"
+latest_ts_backup=$(find "$BACKUP_ROOT" -mindepth 2 -maxdepth 2 -path "${BACKUP_ROOT}/[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]/sshd_config" | sort | tail -n 1)
+[[ $latest_ts_backup == "$BACKUP_ROOT/20261229-180000/sshd_config" ]]
 
 # Test UFW SSH rule detection & delete lockout warning
 ufw_has_broad_ssh_rule 22

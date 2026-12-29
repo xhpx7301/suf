@@ -7,6 +7,22 @@ UNINSTALL_TARGET="/usr/local/sbin/suf-uninstall"
 BACKUP_DIR="/var/backups/suf/installer"
 ORIGINAL_DIR="/var/backups/suf/original-state"
 NO_LAUNCH=0
+STAGING_DIR=""
+STAGED_TARGET=""
+STAGED_UNINSTALLER=""
+
+cleanup_install() {
+  if [[ -n $STAGING_DIR && -d $STAGING_DIR ]]; then
+    rm -rf "$STAGING_DIR" || true
+  fi
+  if [[ -n $STAGED_TARGET && -e $STAGED_TARGET ]]; then
+    rm -f "$STAGED_TARGET" || true
+  fi
+  if [[ -n $STAGED_UNINSTALLER && -e $STAGED_UNINSTALLER ]]; then
+    rm -f "$STAGED_UNINSTALLER" || true
+  fi
+}
+trap cleanup_install EXIT
 
 case "${1:-}" in
   "") ;;
@@ -66,6 +82,7 @@ capture_original_state() {
 
   install -d -m 700 -o root -g root /var/backups/suf
   staging=$(mktemp -d /var/backups/suf/.original-state.XXXXXX)
+  STAGING_DIR=$staging
   chmod 700 "$staging"
   if [[ -f /etc/ssh/sshd_config && ! -L /etc/ssh/sshd_config ]]; then
     cp -a /etc/ssh/sshd_config "$staging/sshd_config"
@@ -102,6 +119,7 @@ capture_original_state() {
   systemctl is-active fail2ban 2>/dev/null >"$staging/fail2ban-active" || true
   systemctl is-enabled fail2ban 2>/dev/null >"$staging/fail2ban-enabled" || true
   mv "$staging" "$ORIGINAL_DIR"
+  STAGING_DIR=""
   printf '[INFO] 安装前配置已保存到 %s；后续更新不会覆盖此快照。\n' "$ORIGINAL_DIR"
 }
 
@@ -123,19 +141,17 @@ elif [[ -e $LINK ]]; then
   die "${LINK} 已存在且不是符号链接，请人工处理后重试。"
 fi
 
-staged_target=$(mktemp /usr/local/sbin/.suf.install.XXXXXX)
-trap 'rm -f "$staged_target"' EXIT
-install -m 755 -o root -g root "$SOURCE" "$staged_target"
-bash -n "$staged_target"
-mv -f "$staged_target" "$TARGET"
-trap - EXIT
+STAGED_TARGET=$(mktemp /usr/local/sbin/.suf.install.XXXXXX)
+install -m 755 -o root -g root "$SOURCE" "$STAGED_TARGET"
+bash -n "$STAGED_TARGET"
+mv -f "$STAGED_TARGET" "$TARGET"
+STAGED_TARGET=""
 ln -sfn "$TARGET" "$LINK"
-staged_uninstaller=$(mktemp /usr/local/sbin/.suf-uninstall.install.XXXXXX)
-trap 'rm -f "$staged_uninstaller"' EXIT
-install -m 755 -o root -g root "${SCRIPT_DIR}/uninstall.sh" "$staged_uninstaller"
-bash -n "$staged_uninstaller"
-mv -f "$staged_uninstaller" "$UNINSTALL_TARGET"
-trap - EXIT
+STAGED_UNINSTALLER=$(mktemp /usr/local/sbin/.suf-uninstall.install.XXXXXX)
+install -m 755 -o root -g root "${SCRIPT_DIR}/uninstall.sh" "$STAGED_UNINSTALLER"
+bash -n "$STAGED_UNINSTALLER"
+mv -f "$STAGED_UNINSTALLER" "$UNINSTALL_TARGET"
+STAGED_UNINSTALLER=""
 
 printf '[ OK ] 已安装 %s\n' "$($TARGET --version)"
 printf '[ OK ] 现在可以执行：suf\n'
