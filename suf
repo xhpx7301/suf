@@ -2168,8 +2168,11 @@ unban_current_ssh_ip_if_needed() {
 
 sync_fail2ban_ssh_port() {
   local new_port=$1 backup_file tmp
-  [[ -f $FAIL2BAN_JAIL_FILE ]] || return 0
   command -v fail2ban-client >/dev/null 2>&1 || return 0
+  if [[ ! -f $FAIL2BAN_JAIL_FILE ]]; then
+    ensure_fail2ban_systemd_backend
+  fi
+  [[ -f $FAIL2BAN_JAIL_FILE ]] || return 0
   backup_file=$(backup_fail2ban_jail "$FAIL2BAN_JAIL_FILE")
 
   tmp=$(mktemp)
@@ -2237,7 +2240,7 @@ configure_fail2ban_sshd() {
 enabled = true
 port = ${ssh_port}
 backend = systemd
-journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd + _COMM=sshd-session
+journalmatch = _SYSTEMD_UNIT=ssh.service + _SYSTEMD_UNIT=sshd.service + _COMM=sshd + _COMM=sshd-session
 maxretry = ${maxretry}
 findtime = ${findtime}
 bantime = ${bantime}
@@ -2341,18 +2344,24 @@ install_fail2ban_service() {
 }
 
 ensure_fail2ban_systemd_backend() {
-  local ignoreip_list client_ip tmp
+  local ignoreip_list client_ip ssh_port tmp
   mkdir -p "$FAIL2BAN_JAIL_DIR"
   client_ip=$(current_ssh_client_ip || true)
   ignoreip_list=$(merge_fail2ban_ignoreip)
+  ssh_port=$(current_ssh_port 2>/dev/null || printf '%s\n' "$DEFAULT_SSH_PORT")
+  valid_port "$ssh_port" || ssh_port="$DEFAULT_SSH_PORT"
 
   # Debian may enable the sshd jail by default while still expecting
-  # /var/log/auth.log. Override backend and whitelist current SSH client IP.
+  # /var/log/auth.log and port=22. Override backend, active SSH port,
+  # Debian 12/13 journalmatch (sshd-session), and client ignoreip.
   if [[ ! -e $FAIL2BAN_JAIL_FILE ]]; then
     cat >"$FAIL2BAN_JAIL_FILE" <<EOF
 # Managed by SUF: use journald when /var/log/auth.log is unavailable.
 [sshd]
+enabled = true
+port = ${ssh_port}
 backend = systemd
+journalmatch = _SYSTEMD_UNIT=ssh.service + _SYSTEMD_UNIT=sshd.service + _COMM=sshd + _COMM=sshd-session
 ignoreip = ${ignoreip_list}
 EOF
     chmod 600 "$FAIL2BAN_JAIL_FILE"
