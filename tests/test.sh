@@ -31,9 +31,11 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
 # Non-root / Windows Git Bash shims for root ownership and NTFS permission flags
+if [[ ${OSTYPE:-} == msys* || ${OSTYPE:-} == cygwin* ]]; then
+  chmod() { return 0; }
+fi
 if [[ ${EUID:-1} -ne 0 ]] || [[ ${OSTYPE:-} == msys* || ${OSTYPE:-} == cygwin* ]]; then
   chown() { return 0; }
-  chmod() { return 0; }
   install() {
     local is_dir=0 args=() skip_next=0 arg
     for arg in "$@"; do
