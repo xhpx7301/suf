@@ -1935,6 +1935,7 @@ fail2ban_jail_value() {
   ' "$FAIL2BAN_JAIL_FILE"
 }
 
+# shellcheck disable=SC2120
 merge_fail2ban_ignoreip() {
   local existing="" client_ip="" raw_client="" arg item
   local -a raw_tokens=() parsed_items=() merged=()

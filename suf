@@ -1753,7 +1753,7 @@ apply_docker_source_restriction() {
     "$firewall" -I DOCKER-USER 1 -j SUF-DOCKER
   fi
 
-  established_rule=(-m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment SUF-DOCKER-ESTABLISHED -j ACCEPT)
+  established_rule=(-m conntrack --ctstate "ESTABLISHED,RELATED" -m comment --comment SUF-DOCKER-ESTABLISHED -j ACCEPT)
   if ! "$firewall" -C SUF-DOCKER "${established_rule[@]}" >/dev/null 2>&1; then
     "$firewall" -I SUF-DOCKER 1 "${established_rule[@]}"
   fi
@@ -2279,6 +2279,7 @@ fail2ban_jail_value() {
   ' "$FAIL2BAN_JAIL_FILE"
 }
 
+# shellcheck disable=SC2120
 merge_fail2ban_ignoreip() {
   local existing="" client_ip="" raw_client="" arg item
   local -a raw_tokens=() parsed_items=() merged=()
